@@ -1,0 +1,49 @@
+name: Apply LLM Translator personal.2
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - apply_personal_v2.py
+      - .github/workflows/apply_personal_v2.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  update-personal-version:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out personal repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Apply the personal.2 patch
+        shell: bash
+        run: |
+          if grep -q '1.3.5-custom-v5-personal.2' manifest.json; then
+            echo 'Already personal.2: no patch needed.'
+          else
+            python apply_personal_v2.py
+          fi
+          node --input-type=module --check < index.js
+          python -m json.tool manifest.json > /dev/null
+
+      - name: Commit the updated extension files
+        shell: bash
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add index.js index.html manifest.json
+          if git diff --cached --quiet; then
+            echo 'No extension changes to commit.'
+          else
+            git commit -m 'Update personal translator to personal.2 [skip ci]'
+            git push origin HEAD:main
+          fi
