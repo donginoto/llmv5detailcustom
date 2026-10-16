@@ -15,6 +15,7 @@ import { POPUP_TYPE, callGenericPopup } from '../../../popup.js';
 import { SlashCommandParser } from '../../../slash-commands/SlashCommandParser.js';
 import { SlashCommand } from '../../../slash-commands/SlashCommand.js';
 import { ARGUMENT_TYPE, SlashCommandArgument, SlashCommandNamedArgument } from '../../../slash-commands/SlashCommandArgument.js';
+import { oai_settings } from '../../../openai.js';
 
 const DB_NAME = 'LLMtranslatorDB';
 const STORE_NAME = 'translations';
@@ -749,6 +750,7 @@ async function callLLMAPI(fullPrompt) {
 
     if (provider === 'vertexai') {
         parameters.vertexai_auth_mode = 'full';
+		parameters.vertexai_region = oai_settings.vertexai_region || 'us-central1';
     }
 
     if (extensionSettings.use_reverse_proxy) {
