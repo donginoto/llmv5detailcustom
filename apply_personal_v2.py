@@ -132,8 +132,11 @@ function initializeAuthorDetailsClick() {
 def patch_js(t):
     if 'restoreLastSavedTranslation(' in t:
         raise ValueError('Already patched; refusing to modify twice.')
-    if 'Personal modification (2026-09-29)' not in t or 'bypassCache = false' not in t:
-        raise ValueError('This is not the expected donginoto/llmv5personal personal.1 version.')
+    # Accept harmless changes to the personal.1 header or function signature.
+    # Every real code modification below still requires exactly one matching
+    # source anchor; a mismatch stops without altering any repository file.
+    if 'async function translateMessage(' not in t:
+        raise ValueError('index.js does not contain the expected translateMessage function.')
     t = once(t, '// 재번역 함수 (교정 또는 문단 맞추기)',
              HELPERS + '// 재번역 함수 (교정 또는 문단 맞추기)', 'helper insert')
     t = once(t, '    hide_retranslate_button: false,',
