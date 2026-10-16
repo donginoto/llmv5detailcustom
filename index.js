@@ -89,6 +89,7 @@ const defaultSettings = {
     auto_mode: autoModeOptions.NONE, // [변경] 기본값: 사용 안 함
     force_sequential_matching: false,
     hide_legacy_translate_button: false,
+    hide_restore_translation_button: false,
     hide_toggle_button: false,
     hide_new_translate_button: true,
     hide_paragraph_button: true,
@@ -300,6 +301,7 @@ function loadSettings() {
 
     // 아이콘 표시/숨김 설정 로드
     $('#hide_legacy_translate_button').prop('checked', extensionSettings.hide_legacy_translate_button);
+    $('#hide_restore_translation_button').prop('checked', extensionSettings.hide_restore_translation_button);
     $('#hide_toggle_button').prop('checked', extensionSettings.hide_toggle_button);
     $('#hide_new_translate_button').prop('checked', extensionSettings.hide_new_translate_button);
     $('#hide_paragraph_button').prop('checked', extensionSettings.hide_paragraph_button);
@@ -1145,6 +1147,7 @@ async function retranslateMessage(messageId, promptType, forceRetranslate = fals
         await deleteTranslationByOriginalText(originalText);
         await addTranslationToDB(originalText, retranslation);
         message.extra.display_text = processTranslationText(originalText, retranslation);
+        llmV2Remember(message, originalText, retranslation);
         // 현재 원문을 저장 (메시지 수정 시 이전 원문의 번역을 삭제하기 위해)
         message.extra.original_text_for_translation = originalText;
 
@@ -1194,125 +1197,179 @@ async function retranslateMessage(messageId, promptType, forceRetranslate = fals
 }
 
 // 단순화된 메시지 번역 함수
-async function translateMessage(messageId, forceTranslate = false, source = 'manual') {
-    const context = getContext();
-    const message = context.chat[messageId];
+// LLM_PERSONAL_V2_COMPAT_20261016
+// Keep the latest raw translation per message swipe, inside chat metadata.
+function llmV2SwipeKey(message) {
+    return String(Number.isInteger(message?.swipe_id) ? message.swipe_id : 0);
+}
 
-    if (!message) {
-        return;
+function llmV2Remember(message, originalText, translatedText) {
+    if (typeof translatedText !== 'string' || !translatedText.trim()) return;
+    message.extra ??= {};
+    const saved = message.extra.llm_saved_translations_by_swipe ??= {};
+    saved[llmV2SwipeKey(message)] = { originalText, translatedText };
+    message.extra.llm_translation_text = translatedText;
+    message.extra.original_text_for_translation = originalText;
+}
+
+function llmV2Saved(message, originalText) {
+    const extra = message?.extra;
+    if (!extra) return null;
+    const bySwipe = extra.llm_saved_translations_by_swipe;
+    const entry = bySwipe?.[llmV2SwipeKey(message)];
+    if (typeof entry?.translatedText === 'string' && entry.translatedText.trim()) {
+        return entry.translatedText;
     }
-
-    if (typeof message.extra !== 'object') {
-        message.extra = {};
+    // Legacy single-message storage is safe only if linked to this source.
+    if (typeof extra.llm_translation_text === 'string' &&
+        extra.original_text_for_translation === originalText) {
+        return extra.llm_translation_text;
     }
+    return null;
+}
 
-    // 번역 진행 중 확인
-    if (translationInProgress[messageId]) {
-        if (source === 'manual') {
-            toastr.info('번역이 이미 진행 중입니다.');
-        }
-        return;
+function llmV2Clear(message) {
+    if (!message?.extra) return;
+    if (message.extra.llm_saved_translations_by_swipe) {
+        delete message.extra.llm_saved_translations_by_swipe[llmV2SwipeKey(message)];
     }
+    delete message.extra.llm_translation_text;
+}
 
-    translationInProgress[messageId] = true;
-
-    try {
-        const originalText = substituteParams(message.mes, context.name1, message.name);
-
-        // [추가할 코드] 원문이 없거나 공백뿐이면 즉시 종료 (무한 루프 방지)
-        if (!originalText || !originalText.trim()) return;
-
-        // 번역 시작 알림 (조건부)
-        // 1. 모든 수동 번역시 표시
-        // 2. 자동 번역시: DB에 번역문이 없는 새로운 메시지만 표시 (스와이프 기존 번역 제외)
-        let showStartToast = false;
-        if (source === 'manual' ||
-            source === 'handleTranslateButtonClick' ||
-            source === 'handleTranslateButtonClick_retranslate') {
-            showStartToast = true;
-        } else if (source === 'auto' && !message.extra.display_text) {
-            // 자동 번역시: DB에서 번역문을 가져올 수 있는지 먼저 확인
-            const existingTranslation = await getTranslationFromDB(originalText);
-
-            // DB에 번역문이 없는 경우만 토스트 표시 (새로운 메시지)
-            if (!existingTranslation) {
-                showStartToast = true;
-            }
-        }
-
-        if (showStartToast) {
-            toastr.info(`번역을 시작합니다 #${messageId}`);
-        }
-
-        // 강제 번역이거나 번역문이 없는 경우, 또는 자동 번역시 원문이 바뀐 경우
-        let shouldTranslate = forceTranslate || !message.extra.display_text;
-
-        // 자동 번역시 원문이 바뀌었는지 확인
-        if (!shouldTranslate && source === 'auto' && message.extra.display_text) {
-            // DB에서 현재 원문에 대한 번역이 있는지 확인
-            const cachedForCurrentText = await getTranslationFromDB(originalText);
-            if (!cachedForCurrentText) {
-                shouldTranslate = true;
-            }
-        }
-
-        if (shouldTranslate) {
-            // 캐시된 번역 확인
-            const cachedTranslation = await getTranslationFromDB(originalText);
-
-            if (cachedTranslation) {
-                message.extra.display_text = processTranslationText(originalText, cachedTranslation);
-                // 현재 원문을 저장 (메시지 수정 시 이전 원문의 번역을 삭제하기 위해)
-                message.extra.original_text_for_translation = originalText;
-                if (source !== 'auto') {
-                    toastr.info('IndexedDB에서 번역문을 가져왔습니다.');
+// Update existing IndexedDB rows without deleting older translations first.
+// A rejected transaction leaves the previous record intact.
+async function llmV2Upsert(originalText, translatedText) {
+    const db = await openDB();
+    const record = {
+        originalText,
+        translation: translatedText,
+        provider: extensionSettings.llm_provider,
+        model: extensionSettings.llm_model,
+        date: new Date(Date.now() + 9 * 60 * 60 * 1000).toISOString(),
+    };
+    return new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, 'readwrite');
+        const store = tx.objectStore(STORE_NAME);
+        const cursorReq = store.index('originalText').openCursor(IDBKeyRange.only(originalText));
+        let found = false;
+        cursorReq.onsuccess = () => {
+            const cursor = cursorReq.result;
+            if (cursor) {
+                if (!found) {
+                    cursor.update({ ...record, id: cursor.primaryKey });
+                    found = true;
+                } else {
+                    cursor.delete();
                 }
-            } else {
-                // 새로 번역
-                const translation = await translate(originalText);
-                await addTranslationToDB(originalText, translation);
-                message.extra.display_text = processTranslationText(originalText, translation);
+                cursor.continue();
+            } else if (!found) {
+                store.add(record);
             }
+        };
+        cursorReq.onerror = () => tx.abort();
+        tx.oncomplete = () => { db.close(); resolve(); };
+        tx.onerror = () => { db.close(); reject(tx.error || new Error('IndexedDB update failed')); };
+        tx.onabort = () => { db.close(); reject(tx.error || new Error('IndexedDB update aborted')); };
+    });
+}
 
-            // 현재 원문을 저장 (메시지 수정 시 이전 원문의 번역을 삭제하기 위해)
-            message.extra.original_text_for_translation = originalText;
+async function llmV2Restore(messageId) {
+    const context = getContext();
+    const message = context.chat?.[messageId];
+    if (!message) return;
+    if (translationInProgress[messageId]) {
+        toastr.info('번역이 진행 중입니다.');
+        return;
+    }
+    const source = message.mes, swipe = message.swipe_id;
+    const original = substituteParams(source, context.name1, message.name);
+    const saved = llmV2Saved(message, original) ?? await getTranslationFromDB(original);
+    if (getContext().chat !== context.chat || context.chat[messageId] !== message ||
+        message.mes !== source || message.swipe_id !== swipe) return;
+    if (typeof saved !== 'string' || !saved.trim()) {
+        toastr.warning('저장된 번역이 없습니다.');
+        return;
+    }
+    message.extra ??= {};
+    message.extra.display_text = processTranslationText(original, saved);
+    llmV2Remember(message, original, saved);
+    delete message.extra.original_translation_backup;
+    updateMessageBlock(messageId, message);
+    emitTranslationUIUpdate(messageId, 'restore_saved_translation');
+    $(`#chat .mes[mesid="${messageId}"] .mes_text`).data('showing-original', false);
+    await context.saveChat();
+    toastr.success(`저장된 번역을 복원했습니다 #${messageId}`);
+}
 
-            // 원문 표시 백업 초기화 (새로 번역했으므로)
-            delete message.extra.original_translation_backup;
+// A native summary can be obstructed by message click handlers.
+// Act only on author-provided details; do not interfere with LLM Translator's
+// own folded original/translation UI.
+function llmV2EnableDetailsClicks() {
+    if (window.__llmV2DetailsClicks) return;
+    window.__llmV2DetailsClicks = true;
+    document.addEventListener('click', function(event) {
+        const target = event.target instanceof Element ? event.target : null;
+        const summary = target?.closest('summary');
+        if (!summary || !summary.matches('#chat .mes_text details > summary')) return;
+        const details = summary.parentElement;
+        if (details.classList.contains('llm-translator-details')) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        details.open = !details.open;
+    }, true);
+}
 
-            updateMessageBlock(messageId, message);
-			
-            // 번역 완료 이벤트 발생
-            eventSource.emit('EXTENSION_LLM_TRANSLATE_DONE', {
-                messageId: messageId,
-                originalText: originalText,
-                translatedText: message.extra.display_text,
-                type: 'translation'
-            });
-
-			// [추가] 재렌더링 트리거
-			emitTranslationUIUpdate(messageId, 'translation');
-			
-            // 번역문 표시 플래그 설정 (Font Manager 등 다른 확장과의 호환성을 위해)
-            // updateMessageBlock 후 DOM이 완전히 업데이트된 후 플래그 설정
-            setTimeout(() => {
-                const messageBlock = $(`#chat .mes[mesid="${messageId}"]`);
-                const textBlock = messageBlock.find('.mes_text');
-                textBlock.data('showing-original', false);
-            }, 100);
-
-            await context.saveChat();
+// The brain icon bypasses all caches; ordinary automatic renders do not.
+async function translateMessage(messageId, forceTranslate = false, source = 'manual', { bypassCache = false } = {}) {
+    const context = getContext();
+    const message = context.chat?.[messageId];
+    if (!message) return;
+    message.extra ??= {};
+    if (translationInProgress[messageId]) {
+        if (source === 'manual' || bypassCache) toastr.info('번역이 이미 진행 중입니다.');
+        return;
+    }
+    const sourceText = message.mes;
+    const swipe = message.swipe_id;
+    const stillCurrent = () => getContext().chat === context.chat &&
+        context.chat[messageId] === message && message.mes === sourceText && message.swipe_id === swipe;
+    translationInProgress[messageId] = true;
+    try {
+        const originalText = substituteParams(sourceText, context.name1, message.name);
+        if (!originalText?.trim()) return;
+        if (!bypassCache && !forceTranslate && message.extra.display_text) return;
+        if (bypassCache || source === 'manual') {
+            toastr.info(`${bypassCache ? '새 번역' : '번역'}을 시작합니다 #${messageId}`);
         }
+        let translated = bypassCache ? null : llmV2Saved(message, originalText);
+        if (!translated) translated = bypassCache ? null : await getTranslationFromDB(originalText);
+        if (!stillCurrent()) return;
+        if (!translated) {
+            translated = await translate(originalText);
+            if (typeof translated !== 'string' || !translated.trim()) {
+                throw new Error('빈 번역 응답입니다. 기존 번역을 유지합니다.');
+            }
+            if (!stillCurrent()) return;
+            await llmV2Upsert(originalText, translated);
+        }
+        if (!stillCurrent()) return;
+        message.extra.display_text = processTranslationText(originalText, translated);
+        llmV2Remember(message, originalText, translated);
+        delete message.extra.original_translation_backup;
+        updateMessageBlock(messageId, message);
+        eventSource.emit('EXTENSION_LLM_TRANSLATE_DONE', {
+            messageId, originalText, translatedText: message.extra.display_text,
+            type: bypassCache ? 'retranslation' : 'translation',
+        });
+        emitTranslationUIUpdate(messageId, bypassCache ? 'retranslation' : 'translation');
+        setTimeout(() => {
+            $(`#chat .mes[mesid="${messageId}"] .mes_text`).data('showing-original', false);
+        }, 100);
+        await context.saveChat();
+        if (bypassCache) toastr.success(`새 번역 완료 #${messageId}`);
     } catch (error) {
-        console.error('Translation error:', error);
-
-        // 구체적인 에러 메시지 표시
-        let errorMessage = '번역에 실패했습니다.';
-        if (error.message) {
-            errorMessage = error.message;
-        }
-
-        toastr.error(`메시지 #${messageId} ${errorMessage}`, '번역 실패', { timeOut: 10000 });
+        console.error('[LLM Translator] Translation error:', error);
+        toastr.error(`메시지 #${messageId}: ${error.message || '번역에 실패했습니다.'}`, '번역 실패', { timeOut: 10000 });
     } finally {
         translationInProgress[messageId] = false;
     }
@@ -1439,6 +1496,7 @@ function validateAndNormalizeMessageId(messageIdStr) {
 // 아이콘 표시/숨김 업데이트 함수
 function updateButtonVisibility() {
     $('.mes_legacy_translate').toggle(!extensionSettings.hide_legacy_translate_button);
+    $('.mes_restore_saved_translation').toggle(!extensionSettings.hide_restore_translation_button);
     $('.mes_llm_translate').toggle(!extensionSettings.hide_new_translate_button);
     $('.mes_toggle_original').toggle(!extensionSettings.hide_toggle_button);
     $('.mes_paragraph_correction').toggle(!extensionSettings.hide_paragraph_button);
@@ -1668,10 +1726,15 @@ const createTranslateButtons = (mesBlock) => {
     }
 
     // 1. 기존 번역 아이콘 (뇌) - 순수 번역 기능
+    const restoreSavedButton = $('<div>')
+        .addClass('mes_button mes_restore_saved_translation fa-solid fa-clock-rotate-left interactable')
+        .attr({ 'title': '마지막 저장 번역 복원 (API 호출 없음)',
+            'aria-label': '저장된 번역 복원', 'role': 'button', 'tabindex': '0' });
+
     const legacyTranslateButton = $('<div>')
         .addClass('mes_button mes_legacy_translate fa-solid fa-brain interactable')
         .attr({
-            'title': 'LLM 번역 (기존)',
+            'title': 'LLM 새 번역 (매번 API 호출)',
             'data-i18n': '[title]LLM 번역 (기존)',
             'tabindex': '0'
         });
@@ -1747,6 +1810,8 @@ const createTranslateButtons = (mesBlock) => {
     extraMesButtons.prepend(editButton);
     extraMesButtons.prepend(toggleButton);
     extraMesButtons.prepend(newTranslateButton);
+    if (extensionSettings.hide_restore_translation_button) restoreSavedButton.hide();
+    extraMesButtons.prepend(restoreSavedButton);
     extraMesButtons.prepend(legacyTranslateButton);
 };
 
@@ -1780,7 +1845,7 @@ async function editTranslation(messageId) {
     const originalMessageText = substituteParams(message.mes, context.name1, message.name);
     let originalDbTranslation;
     try {
-        originalDbTranslation = await getTranslationFromDB(originalMessageText);
+        originalDbTranslation = llmV2Saved(message, originalMessageText) ?? await getTranslationFromDB(originalMessageText);
         if (originalDbTranslation === null) {
             toastr.error('오류: 화면에는 번역문이 있으나 DB에서 원본을 찾을 수 없습니다.');
             return;
@@ -1835,6 +1900,7 @@ async function editTranslation(messageId) {
             try {
                 await deleteTranslationByOriginalText(originalTextForDbKey);
                 delete message.extra.display_text; // 명시적 삭제
+                llmV2Clear(message);
                 await updateMessageBlock(messageId, message);
                 await context.saveChat();
                 toastr.success('번역문이 삭제되었습니다.');
@@ -1852,6 +1918,7 @@ async function editTranslation(messageId) {
                 // 화면 표시 업데이트
                 const processedNewText = processTranslationText(originalTextForDbKey, newText);
                 message.extra.display_text = processedNewText;
+                llmV2Remember(message, originalTextForDbKey, newText);
 
                 await updateMessageBlock(messageId, message);
                 await context.saveChat();
@@ -2091,79 +2158,61 @@ const handleIncomingMessage = createEventHandler(translateIncomingMessage, () =>
 const handleOutgoingMessage = createEventHandler(translateOutgoingMessage, () => shouldTranslate(outgoingTypes));
 
 // [수정] 메시지 수정 시 번역문 정리 및 재번역 로직
+// Preserve saved translations when a message's source text is edited.
 async function handleMessageEdit(messageId) {
     const context = getContext();
-    const message = context.chat[messageId];
-
+    const message = context.chat?.[messageId];
     if (!message) return;
-
-    // 메시지 수정시 기존 번역문 초기화
-    if (message.extra?.display_text) {
-        // 현재 메시지의 원문 가져오기 (수정 후 원문)
-        const currentOriginalText = substituteParams(message.mes, context.name1, message.name);
-
-        // 저장된 이전 원문과 비교하여 실제로 수정되었는지 확인
-        const previousOriginalText = message.extra.original_text_for_translation;
-
-        if (previousOriginalText && previousOriginalText !== currentOriginalText) {
-            // 실제로 원문이 변경된 경우에만 이전 원문의 번역 삭제
-            try {
-                await deleteTranslationByOriginalText(previousOriginalText);
-                logDebug(`Message ${messageId} was actually edited. Deleted translation for previous original text: "${previousOriginalText.substring(0, 50)}..."`);
-            } catch (error) {
-                // DB에 해당 번역이 없을 수도 있음
-                if (error.message !== 'no matching data') {
-                    console.warn(`Failed to delete translation for previous original text:`, error);
-                }
-            }
-
-            // display_text 삭제 (실제로 수정된 경우에만)
-            delete message.extra.display_text;
-
-            // 현재 원문을 저장 (나중에 또 수정될 수 있으므로)
-            message.extra.original_text_for_translation = currentOriginalText;
-
-            // UI도 즉시 업데이트
-            updateMessageBlock(messageId, message);
-
-            // [변경] 자동 번역 모드 확인 및 재번역 실행
-            const isUser = message.is_user;
-            const currentMode = extensionSettings.auto_mode;
-            
-            // 유저 메시지이면서 outgoingTypes에 포함되거나, AI 메시지이면서 incomingTypes에 포함되면 번역
-            const shouldRetranslate = (isUser && outgoingTypes.includes(currentMode)) ||
-                                      (!isUser && incomingTypes.includes(currentMode));
-
-            if (shouldRetranslate) {
-                setTimeout(() => {
-                    translateMessage(messageId, false, 'auto').catch(e => console.warn('Edit auto-translation failed', e));
-                }, 100); // 약간의 지연을 두어 UI 업데이트 후 번역
-            }
-        } else if (previousOriginalText && previousOriginalText === currentOriginalText) {
-            // 수정 버튼을 눌렀지만 실제로는 수정하지 않은 경우 유지
-            logDebug(`Message ${messageId} edit button was clicked but no actual changes were made. Keeping translation data.`);
-        } else {
-            // 기존 동작 유지
-            delete message.extra.display_text;
-            updateMessageBlock(messageId, message);
-
-            // [변경] 자동 번역 모드 확인 (위와 동일 로직)
-            const isUser = message.is_user;
-            const currentMode = extensionSettings.auto_mode;
-            const shouldRetranslate = (isUser && outgoingTypes.includes(currentMode)) ||
-                                      (!isUser && incomingTypes.includes(currentMode));
-
-            if (shouldRetranslate) {
-                setTimeout(() => {
-                    translateMessage(messageId, false, 'auto').catch(e => console.warn('Edit auto-translation failed', e));
-                }, 100);
-            }
-        }
+    message.extra ??= {};
+    const saved = typeof translationsBeforeEdit !== 'undefined'
+        ? translationsBeforeEdit.get(message) : undefined;
+    if (typeof translationsBeforeEdit !== 'undefined') translationsBeforeEdit.delete(message);
+    const source = message.mes, swipe = message.swipe_id;
+    const original = substituteParams(source, context.name1, message.name);
+    const previous = saved?.originalText ?? message.extra.original_text_for_translation;
+    const backup = saved?.translationBackup ?? message.extra.original_translation_backup;
+    const oldDisplay = saved?.displayText ?? message.extra.display_text;
+    let raw = saved?.rawTranslation ?? llmV2Saved(message, previous);
+    if (!raw && previous) {
+        try { raw = await getTranslationFromDB(previous); }
+        catch (error) { console.warn('[LLM Translator] Old cache not readable', error); }
     }
+    if (!raw && oldDisplay && !backup && extensionSettings.translation_display_mode === 'disabled') {
+        raw = oldDisplay;
+    }
+    if (getContext().chat !== context.chat || context.chat[messageId] !== message ||
+        message.mes !== source || message.swipe_id !== swipe) return;
+    if (!raw && !oldDisplay && !backup) return;
+    if (raw) {
+        if (previous !== original) {
+            try { await llmV2Upsert(original, raw); }
+            catch (error) { console.warn('[LLM Translator] Edit cache migration failed', error); }
+        }
+        llmV2Remember(message, original, raw);
+    }
+    const display = raw ? processTranslationText(original, raw) : (backup || oldDisplay);
+    if (backup) {
+        message.extra.original_translation_backup = display;
+        message.extra.display_text = original;
+    } else {
+        message.extra.display_text = display;
+        delete message.extra.original_translation_backup;
+    }
+    if (!raw && previous) message.extra.original_text_for_translation = previous;
+    updateMessageBlock(messageId, message);
+    $(`#chat .mes[mesid="${messageId}"] .mes_text`).data('showing-original', Boolean(backup));
+    emitTranslationUIUpdate(messageId, 'source_edit');
+    await context.saveChat();
 }
 
 // 이벤트 핸들러 등록 함수
 function initializeEventHandlers() {
+    llmV2EnableDetailsClicks();
+    $('#hide_restore_translation_button').off('change.llmV2').on('change.llmV2', function() {
+        extensionSettings.hide_restore_translation_button = $(this).is(':checked');
+        saveSettingsDebounced();
+        updateButtonVisibility();
+    });
 
 
 
@@ -2444,8 +2493,15 @@ function initializeEventHandlers() {
     // 메시지 버튼 클릭 이벤트 (통합된 위임 방식)
     $(document).on('click', '.mes .mes_legacy_translate', function () {
         const messageId = $(this).closest('.mes').attr('mesid');
-        translateMessage(messageId, true, 'manual');
+        translateMessage(messageId, true, 'manual', { bypassCache: true });
     })
+        .on('click', '.mes .mes_restore_saved_translation', function () {
+            const id = $(this).closest('.mes').attr('mesid');
+            llmV2Restore(id).catch(error => {
+                console.error('[LLM Translator] restore failed', error);
+                toastr.error('저장된 번역을 복원하지 못했습니다.');
+            });
+        })
         .on('click', '.mes .mes_llm_translate', function () {
             const messageId = $(this).closest('.mes').attr('mesid');
             handleTranslateButtonClick(messageId);
@@ -3986,6 +4042,9 @@ function emitTranslationUIUpdate(messageId, type) {
  * '선결 마스킹 -> 스켈레톤 추출 -> 주입 -> 교차 복원'의 5단계 파이프라인으로 처리합니다.
  */
 function processTranslationText(originalText, translatedText) {
+    if (typeof translatedText === 'string' && /<details\b/i.test(translatedText)) {
+        return correctBackticks(translatedText);
+    }
     const displayMode = extensionSettings.translation_display_mode || 'disabled';
 
     // 0. 기본 모드 체크 (빠른 반환)
