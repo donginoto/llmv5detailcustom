@@ -22,7 +22,8 @@ const STORE_NAME = 'translations';
 const METADATA_BACKUP_KEY = 'llmTranslationCacheBackup'; // 메타데이터 백업 키
 const RULE_PROMPT_KEY = 'llmRulePrompt'; // 규칙 프롬프트 메타데이터 키
 const extensionName = "llm-translator-custom";
-const extensionFolderPath = `scripts/extensions/third-party/${extensionName}`;
+// Keep the settings key stable even when installed under the Git repository name.
+const extensionFolderPath = new URL('.', import.meta.url).href.slice(0, -1);
 const DEBUG_MODE = false; // 디버그 로그 활성화 플래그
 
 // [변경] 마스킹 패턴 상수 (단일 고정)
@@ -91,6 +92,7 @@ const defaultSettings = {
     force_sequential_matching: false,
     hide_legacy_translate_button: false,
     hide_restore_translation_button: false,
+    hide_register_translation_button: false,
     hide_toggle_button: false,
     hide_new_translate_button: true,
     hide_paragraph_button: true,
@@ -303,6 +305,7 @@ function loadSettings() {
     // 아이콘 표시/숨김 설정 로드
     $('#hide_legacy_translate_button').prop('checked', extensionSettings.hide_legacy_translate_button);
     $('#hide_restore_translation_button').prop('checked', extensionSettings.hide_restore_translation_button);
+    $('#hide_register_translation_button').prop('checked', extensionSettings.hide_register_translation_button);
     $('#hide_toggle_button').prop('checked', extensionSettings.hide_toggle_button);
     $('#hide_new_translate_button').prop('checked', extensionSettings.hide_new_translate_button);
     $('#hide_paragraph_button').prop('checked', extensionSettings.hide_paragraph_button);
@@ -1241,13 +1244,13 @@ function llmV2Clear(message) {
 
 // Update existing IndexedDB rows without deleting older translations first.
 // A rejected transaction leaves the previous record intact.
-async function llmV2Upsert(originalText, translatedText) {
+async function llmV2Upsert(originalText, translatedText, { manual = false, isCurrent } = {}) {
     const db = await openDB();
     const record = {
         originalText,
         translation: translatedText,
-        provider: extensionSettings.llm_provider,
-        model: extensionSettings.llm_model,
+        provider: manual ? 'manual' : extensionSettings.llm_provider,
+        model: manual ? 'external' : extensionSettings.llm_model,
         date: new Date(Date.now() + 9 * 60 * 60 * 1000).toISOString(),
     };
     return new Promise((resolve, reject) => {
@@ -1256,6 +1259,10 @@ async function llmV2Upsert(originalText, translatedText) {
         const cursorReq = store.index('originalText').openCursor(IDBKeyRange.only(originalText));
         let found = false;
         cursorReq.onsuccess = () => {
+            if (isCurrent && !isCurrent()) {
+                tx.abort();
+                return;
+            }
             const cursor = cursorReq.result;
             if (cursor) {
                 if (!found) {
@@ -1276,6 +1283,15 @@ async function llmV2Upsert(originalText, translatedText) {
     });
 }
 
+function displaySavedTranslation(messageId, message, originalText, translatedText, type) {
+    llmV2Remember(message, originalText, translatedText);
+    message.extra.display_text = processTranslationText(originalText, translatedText);
+    delete message.extra.original_translation_backup;
+    updateMessageBlock(messageId, message);
+    $(`#chat .mes[mesid="${messageId}"] .mes_text`).data('showing-original', false);
+    emitTranslationUIUpdate(messageId, type);
+}
+
 async function llmV2Restore(messageId) {
     const context = getContext();
     const message = context.chat?.[messageId];
@@ -1293,15 +1309,82 @@ async function llmV2Restore(messageId) {
         toastr.warning('저장된 번역이 없습니다.');
         return;
     }
-    message.extra ??= {};
-    message.extra.display_text = processTranslationText(original, saved);
-    llmV2Remember(message, original, saved);
-    delete message.extra.original_translation_backup;
-    updateMessageBlock(messageId, message);
-    emitTranslationUIUpdate(messageId, 'restore_saved_translation');
-    $(`#chat .mes[mesid="${messageId}"] .mes_text`).data('showing-original', false);
+    displaySavedTranslation(messageId, message, original, saved, 'restore_saved_translation');
     await context.saveChat();
     toastr.success(`저장된 번역을 복원했습니다 #${messageId}`);
+}
+
+// Register a complete translation without sending the source or the pasted text to an LLM.
+async function registerTranslation(messageId) {
+    const context = getContext();
+    const message = context.chat?.[messageId];
+    if (!message) {
+        toastr.warning('번역문을 등록할 원문이 없습니다.');
+        return;
+    }
+    if (translationInProgress[messageId]) {
+        toastr.info('번역이 진행 중입니다. 완료 후 다시 시도해 주세요.');
+        return;
+    }
+
+    const source = message.mes;
+    const swipe = message.swipe_id;
+    const registration = Symbol('registerTranslation');
+    const isCurrent = () => {
+        const current = getContext();
+        return translationInProgress[messageId] === registration &&
+            current.chatId === context.chatId && current.chat === context.chat &&
+            current.chat[messageId] === message && message.mes === source && message.swipe_id === swipe;
+    };
+    const changed = '메시지나 스와이프가 바뀌어 번역문을 등록하지 않았습니다.';
+    translationInProgress[messageId] = registration;
+    try {
+        const originalText = substituteParams(source ?? '', context.name1, message.name);
+        if (!originalText?.trim()) {
+            toastr.warning('번역문을 등록할 원문이 없습니다.');
+            return;
+        }
+        const existing = llmV2Saved(message, originalText) || message.extra?.display_text ||
+            message.extra?.original_translation_backup || await getTranslationFromDB(originalText);
+        if (!isCurrent()) return toastr.warning(changed);
+
+        const preview = originalText.trim().replace(/\s+/g, ' ');
+        const header = $('<div>').append(
+            $('<h3>').text(`번역문 등록 · #${messageId}`),
+            $('<p>').text(preview.length > 100 ? preview.slice(0, 100) + '…' : preview),
+            $('<small>').text(existing
+                ? '기존 번역과 같은 원문의 번역 캐시를 덮어씁니다. 원문은 그대로 유지됩니다.'
+                : '원문은 그대로 두고 번역문만 저장합니다.'),
+        );
+        const translation = await callGenericPopup(header, POPUP_TYPE.INPUT, '', {
+            rows: 14, wider: true, leftAlign: true,
+            placeholder: '외부에서 번역한 내용을 여기에 붙여 넣으세요.',
+            okButton: existing ? '덮어쓰기' : '등록',
+            cancelButton: '취소',
+            onClosing: ({ value }) => {
+                if (typeof value !== 'string' || value.trim()) return true;
+                toastr.warning('번역문을 입력해 주세요.');
+                return false;
+            },
+        });
+        if (typeof translation !== 'string' || !translation.trim()) return;
+        if (!isCurrent()) return toastr.warning(changed);
+
+        await llmV2Upsert(originalText, translation, { manual: true, isCurrent });
+        if (!isCurrent()) return toastr.warning(changed);
+        displaySavedTranslation(messageId, message, originalText, translation, 'register');
+        eventSource.emit('EXTENSION_LLM_TRANSLATE_DONE', {
+            messageId, originalText, translatedText: message.extra.display_text, type: 'register',
+        });
+        await context.saveChat();
+        toastr.success(`번역문을 등록했습니다 #${messageId}`);
+    } catch (error) {
+        if (!isCurrent()) return toastr.warning(changed);
+        console.error('[LLM Translator] Registration failed', error);
+        toastr.error('번역문을 저장하지 못했습니다. 다시 시도해 주세요.');
+    } finally {
+        if (translationInProgress[messageId] === registration) delete translationInProgress[messageId];
+    }
 }
 
 // A native summary can be obstructed by message click handlers.
@@ -1500,6 +1583,7 @@ function validateAndNormalizeMessageId(messageIdStr) {
 function updateButtonVisibility() {
     $('.mes_legacy_translate').toggle(!extensionSettings.hide_legacy_translate_button);
     $('.mes_restore_saved_translation').toggle(!extensionSettings.hide_restore_translation_button);
+    $('.mes_register_translation').toggle(!extensionSettings.hide_register_translation_button);
     $('.mes_llm_translate').toggle(!extensionSettings.hide_new_translate_button);
     $('.mes_toggle_original').toggle(!extensionSettings.hide_toggle_button);
     $('.mes_paragraph_correction').toggle(!extensionSettings.hide_paragraph_button);
@@ -1760,6 +1844,13 @@ const createTranslateButtons = (mesBlock) => {
             'tabindex': '0'
         });
 
+    const registerButton = $('<div>')
+        .addClass('mes_button mes_register_translation fa-solid fa-clipboard interactable')
+        .attr({
+            'title': '번역문 등록 (붙여넣기 · API 호출 없음)',
+            'aria-label': '번역문 등록', 'role': 'button', 'tabindex': '0'
+        });
+
     // 4. 편집 아이콘
     const editButton = $('<div>')
         .addClass('mes_button mes_edit_translation fa-solid fa-pen-to-square interactable')
@@ -1811,6 +1902,8 @@ const createTranslateButtons = (mesBlock) => {
     extraMesButtons.prepend(deleteButton);
     extraMesButtons.prepend(paragraphButton);
     extraMesButtons.prepend(editButton);
+    if (extensionSettings.hide_register_translation_button) registerButton.hide();
+    extraMesButtons.prepend(registerButton);
     extraMesButtons.prepend(toggleButton);
     extraMesButtons.prepend(newTranslateButton);
     if (extensionSettings.hide_restore_translation_button) restoreSavedButton.hide();
@@ -2430,7 +2523,7 @@ function initializeEventHandlers() {
     });
 
     // 버튼 가시성 설정 (통합)
-    $('#hide_legacy_translate_button, #hide_toggle_button, #hide_new_translate_button, #hide_paragraph_button, #hide_edit_button, #hide_delete_button').on('change', function () {
+    $('#hide_legacy_translate_button, #hide_toggle_button, #hide_new_translate_button, #hide_paragraph_button, #hide_register_translation_button, #hide_edit_button, #hide_delete_button').on('change', function () {
         const setting = $(this).attr('id');
         extensionSettings[setting] = $(this).is(':checked');
         saveSettingsDebounced();
@@ -2512,6 +2605,9 @@ function initializeEventHandlers() {
         .on('click', '.mes .mes_toggle_original', function () {
             const messageId = $(this).closest('.mes').attr('mesid');
             toggleOriginalText(messageId);
+        })
+        .on('click', '.mes .mes_register_translation', function () {
+            registerTranslation($(this).closest('.mes').attr('mesid'));
         })
         .on('click', '.mes .mes_edit_translation', function () {
             const messageId = $(this).closest('.mes').attr('mesid');
