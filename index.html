@@ -117,6 +117,7 @@
                 <option value="vertexai">Google Vertex AI</option>
                 <option value="openrouter">OpenRouter</option>
                 <option value="deepseek">DeepSeek</option>
+                <option value="custom">사용자 정의 (OpenAI 호환)</option>
             </select>
 
             <label for="llm_model">모델</label>
@@ -125,6 +126,19 @@
             </select>
             <div id="custom_model_container" style="display: none; margin-top: 5px;">
                 <input type="text" id="llm_custom_model" class="text_pole" placeholder="커스텀 모델명 입력 (예: gpt-5-turbo)">
+            </div>
+
+            <!-- 사용자 정의 (OpenAI 호환) 엔드포인트 -->
+            <div id="llm_custom_endpoint_container" style="display: none; margin-top: 5px;">
+                <small style="display: block; margin-bottom: 5px; opacity: 0.8; line-height: 1.4;">
+                    비워 둔 칸은 실리태번 API 연결의 사용자 정의 엔드포인트 설정을 그대로 씁니다.
+                </small>
+                <label for="llm_custom_endpoint_url">엔드포인트 주소</label>
+                <input type="text" id="llm_custom_endpoint_url" class="text_pole" placeholder="비우면 실리태번 설정 사용 (예: https://example.com/v1)">
+                <label for="llm_custom_endpoint_key">API 키</label>
+                <input type="password" id="llm_custom_endpoint_key" class="text_pole" placeholder="비우면 실리태번에 저장된 커스텀 키 사용" autocomplete="off">
+                <label for="llm_custom_endpoint_model">모델명</label>
+                <input type="text" id="llm_custom_endpoint_model" class="text_pole" placeholder="비우면 실리태번에서 고른 커스텀 모델 사용">
             </div>
 
             <!-- 통합 프롬프트 선택 드롭다운 -->

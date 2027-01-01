@@ -83,9 +83,14 @@ const defaultSettings = {
         cohere: 'command',
         vertexai: 'gemini-2.5-pro',
         openrouter: 'google/gemini-2.5-flash-lite',
-        deepseek: 'deepseek-chat'
+        deepseek: 'deepseek-chat',
+        custom: 'custom'
     },
     custom_model: '',
+    // 사용자 정의 (OpenAI 호환) 공급자. 비워 둔 항목은 실리태번의 커스텀 연결 설정을 따라간다
+    custom_endpoint_url: '',
+    custom_endpoint_key: '',
+    custom_endpoint_model: '',
     throttle_delay: '0',
     show_input_translate_button: false,
     auto_mode: autoModeOptions.NONE, // [변경] 기본값: 사용 안 함
@@ -207,11 +212,62 @@ const defaultSettings = {
             frequency_penalty: 0,
             presence_penalty: 0,
             top_p: 1
+        },
+        custom: {
+            max_length: 8000,
+            temperature: 0.7,
+            frequency_penalty: 0,
+            presence_penalty: 0,
+            top_p: 1
         }
     }
 };
 
-// 기본 설정 로드, UI 초기화
+// 복사해 붙여 넣을 때 섞여 들어오는 보이지 않는 문자(U+200B 등)를 지운다. trim()은 이 문자들을 지우지 못한다
+function cleanInvisible(value) {
+    return String(value ?? '').replace(/[\u00AD\u200B-\u200F\u202A-\u202E\u2060-\u2064\uFEFF]/g, '').trim();
+}
+
+// 사용자 정의 (OpenAI 호환) 연결에 쓸 값. 확장에서 비워 둔 항목은 실리태번의 커스텀 연결 설정을 쓴다
+async function getCustomEndpointRequest() {
+    const ownUrl = cleanInvisible(extensionSettings.custom_endpoint_url)
+        .replace(/\/+$/, '')
+        .replace(/\/chat\/completions$/, '');
+    const ownKey = cleanInvisible(extensionSettings.custom_endpoint_key);
+    const model = cleanInvisible(extensionSettings.custom_endpoint_model) || cleanInvisible(oai_settings.custom_model);
+    const url = ownUrl || oai_settings.custom_url;
+
+    if (!url) {
+        throw new Error('사용자 정의 엔드포인트 주소가 없습니다. 실리태번의 API 연결 또는 번역 확장 설정에 주소를 넣어 주세요.');
+    }
+    if (!model) {
+        throw new Error('사용자 정의 모델명이 없습니다. 실리태번의 API 연결 또는 번역 확장 설정에 모델명을 넣어 주세요.');
+    }
+
+    const request = { custom_url: url };
+
+    if (!ownUrl) {
+        request.custom_include_body = substituteParams(oai_settings.custom_include_body || '');
+        request.custom_exclude_body = substituteParams(oai_settings.custom_exclude_body || '');
+        request.custom_include_headers = substituteParams(oai_settings.custom_include_headers || '');
+    }
+
+    if (ownKey) {
+        // 키를 따로 넣었으면 서버가 저장된 커스텀 키로 만드는 Authorization 헤더를 대신한다
+        const headers = request.custom_include_headers || '';
+        const item = /^\s*-/.test(headers) ? '- ' : ''; // 목록 형식(- 이름: 값)으로 적은 헤더에도 맞춘다
+        request.custom_include_headers = [headers, `${item}Authorization: ${JSON.stringify(`Bearer ${ownKey}`)}`]
+            .filter(Boolean).join('\n');
+    } else if (!ownUrl) {
+        // 최신 실리태번은 커스텀 연결마다 키를 따로 묶어 둘 수 있다. 이 파일이 없는 버전에서는 저장된 커스텀 키가 쓰인다
+        const providers = await import('../../../custom-providers.js').catch(() => null);
+        const auth = providers?.getCustomAuth?.(oai_settings);
+        if (auth) request.custom_auth = auth;
+    }
+
+    return { model, request };
+}
+
 // 기본 설정 로드, UI 초기화
 function loadSettings() {
     // Older presets had separate restore and register buttons. Keep access if either was visible.
@@ -252,6 +308,13 @@ function loadSettings() {
     if (!extensionSettings.parameters.deepseek) {
         extensionSettings.parameters.deepseek = defaultSettings.parameters.deepseek;
     }
+
+    if (!extensionSettings.parameters.custom) {
+        extensionSettings.parameters.custom = { ...defaultSettings.parameters.custom };
+    }
+
+    // 예전에 저장된 모델명에 섞인 보이지 않는 문자 제거
+    extensionSettings.custom_model = cleanInvisible(extensionSettings.custom_model);
 	
     // 4. 공급자 사용 이력 초기화
     if (!extensionSettings.provider_model_history) {
@@ -305,6 +368,11 @@ function loadSettings() {
     $('#llm_use_reverse_proxy').prop('checked', extensionSettings.use_reverse_proxy);
     $('#llm_reverse_proxy_url').val(extensionSettings.reverse_proxy_url);
     $('#llm_reverse_proxy_password').val(extensionSettings.reverse_proxy_password);
+
+    // 사용자 정의 (OpenAI 호환) 설정 로드
+    $('#llm_custom_endpoint_url').val(extensionSettings.custom_endpoint_url);
+    $('#llm_custom_endpoint_key').val(extensionSettings.custom_endpoint_key);
+    $('#llm_custom_endpoint_model').val(extensionSettings.custom_endpoint_model);
 
     // 아이콘 표시/숨김 설정 로드
     $('#hide_legacy_translate_button').prop('checked', extensionSettings.hide_legacy_translate_button);
@@ -387,7 +455,7 @@ function updateParameterVisibility(provider) {
     $('.parameter-group').hide();
     
     // 선택된 공급자의 파라미터 그룹만 표시
-    if (provider === 'openrouter' || provider === 'deepseek') {
+    if (provider === 'openrouter' || provider === 'deepseek' || provider === 'custom') {
         // [추가] OpenRouter는 OpenAI 파라미터 UI를 공유함
         $('.openai_params').show();
     } else {
@@ -405,7 +473,7 @@ function loadParameterValues(provider) {
     // 2. [UI 타겟] 화면에서 조작할 요소의 클래스/ID 접미사 결정
     // OpenRouter는 화면에 자신만의 UI가 없고 OpenAI UI를 빌려 씀
     let targetUiSuffix = provider;
-    if (provider === 'openrouter' || provider === 'deepseek') {
+    if (provider === 'openrouter' || provider === 'deepseek' || provider === 'custom') {
         targetUiSuffix = 'openai';
     }
 
@@ -454,7 +522,7 @@ function saveParameterValues(provider) {
 
     // 2. [UI 소스] 값을 읽어올 화면 요소 결정
     let targetUiSuffix = provider;
-    if (provider === 'openrouter' || provider === 'deepseek') {
+    if (provider === 'openrouter' || provider === 'deepseek' || provider === 'custom') {
         targetUiSuffix = 'openai';
     }
 
@@ -483,6 +551,14 @@ function getProviderSpecificParams(provider, params) {
                 presence_penalty: params.presence_penalty,
                 top_p: params.top_p
             };
+        case 'custom': {
+            // 중계 서버 뒤의 모델이 받지 않는 값일 수 있으므로 기본값이면 보내지 않는다
+            const extra = {};
+            if (params.frequency_penalty) extra.frequency_penalty = params.frequency_penalty;
+            if (params.presence_penalty) extra.presence_penalty = params.presence_penalty;
+            if (params.top_p < 1) extra.top_p = params.top_p;
+            return extra;
+        }
         case 'claude':
             return {
                 top_k: params.top_k,
@@ -514,6 +590,18 @@ function getProviderSpecificParams(provider, params) {
 function updateModelList() {
     const provider = $('#llm_provider').val();
     const modelSelect = $('#llm_model');
+
+    // 사용자 정의 공급자는 모델 목록 대신 전용 입력칸을 쓴다
+    const isCustomEndpoint = provider === 'custom';
+    $('#llm_custom_endpoint_container').toggle(isCustomEndpoint);
+    $('#llm_model, label[for="llm_model"]').toggle(!isCustomEndpoint);
+    if (isCustomEndpoint) {
+        $('#custom_model_container').hide();
+        extensionSettings.llm_model = 'custom';
+        extensionSettings.provider_model_history.custom = 'custom';
+        return;
+    }
+
     modelSelect.empty();
 
     const models = {
@@ -677,8 +765,8 @@ function substituteCustomPlaceholders(prompt, isInputTranslation = false) {
 async function callLLMAPI(fullPrompt) {
     const provider = extensionSettings.llm_provider;
     // custom 선택 시 실제 커스텀 모델명 사용
-    const model = extensionSettings.llm_model === 'custom'
-        ? (extensionSettings.custom_model || '')
+    let model = extensionSettings.llm_model === 'custom'
+        ? cleanInvisible(extensionSettings.custom_model)
         : extensionSettings.llm_model;
     const params = extensionSettings.parameters[provider];
 
@@ -715,11 +803,18 @@ async function callLLMAPI(fullPrompt) {
             apiKey = secret_state[SECRET_KEYS.DEEPSEEK];
             chatCompletionSource = 'deepseek';
             break;
+        case 'custom':
+            chatCompletionSource = 'custom';
+            break;
         default:
             throw new Error('지원되지 않는 공급자입니다.');
     }
 
-    if (!apiKey && !extensionSettings.use_reverse_proxy) {
+    let customRequest = {};
+    if (provider === 'custom') {
+        // 키 없이 쓰는 엔드포인트도 있으므로 키는 검사하지 않는다
+        ({ model, request: customRequest } = await getCustomEndpointRequest());
+    } else if (!apiKey && !extensionSettings.use_reverse_proxy) {
         throw new Error(`${provider.toUpperCase()} API 키가 설정되어 있지 않습니다.`);
     }
 
@@ -759,7 +854,9 @@ async function callLLMAPI(fullPrompt) {
 		parameters.vertexai_region = oai_settings.vertexai_region || 'us-central1';
     }
 
-    if (extensionSettings.use_reverse_proxy) {
+    if (provider === 'custom') {
+        Object.assign(parameters, customRequest);
+    } else if (extensionSettings.use_reverse_proxy) {
         parameters.reverse_proxy = extensionSettings.reverse_proxy_url;
         parameters.proxy_password = extensionSettings.reverse_proxy_password;
     }
@@ -813,6 +910,10 @@ async function callLLMAPI(fullPrompt) {
     }
 
     const data = await response.json();
+    // 실리태번 서버는 상대 API의 오류를 200 응답에 담아 보내기도 한다
+    if (data?.error) {
+        throw new Error(`API 오류: ${data.error.message || '자세한 내용은 실리태번 서버 로그를 확인해주세요.'}`);
+    }
     return extractTranslationResult(data, provider);
 }
 
@@ -823,6 +924,7 @@ function extractTranslationResult(data, provider) {
         case 'openai':
         case 'openrouter':
         case 'deepseek':
+        case 'custom':
             result = data.choices?.[0]?.message?.content?.trim();
             break;
         case 'claude':
@@ -2544,7 +2646,15 @@ function initializeEventHandlers() {
 
     // 커스텀 모델명 입력 이벤트
     $('#llm_custom_model').on('input', function () {
-        extensionSettings.custom_model = $(this).val().trim();
+        extensionSettings.custom_model = cleanInvisible($(this).val());
+        saveSettingsDebounced();
+    });
+
+    // 사용자 정의 (OpenAI 호환) 입력 이벤트
+    $('#llm_custom_endpoint_url, #llm_custom_endpoint_key, #llm_custom_endpoint_model').on('change input', function () {
+        extensionSettings.custom_endpoint_url = cleanInvisible($('#llm_custom_endpoint_url').val());
+        extensionSettings.custom_endpoint_key = cleanInvisible($('#llm_custom_endpoint_key').val());
+        extensionSettings.custom_endpoint_model = cleanInvisible($('#llm_custom_endpoint_model').val());
         saveSettingsDebounced();
     });
 
